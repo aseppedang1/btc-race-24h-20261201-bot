@@ -1,171 +1,138 @@
-"""Slow-momentum cbBTC bot for make.fun bars-replay/v1.
+"""BTC race bot: slow momentum, long only, cbBTC (CBBTC) vs USDC.
 
-Protocol: agent-fun/bars-replay/v1, NDJSON on stdin/stdout.
-The harness sends one hello, then one batch per 1-minute bar, then done.
-The bot answers every batch with exactly one reply echoing its seq and
-carrying its orders for that bar. Orders decided on bar t fill at the
-open of bar t+1, so this bot never expects a fill in the same reply.
+Strategy (no fitted magic, all thresholds fixed before seeing the dev PnL):
+  - Wait until 48 bars of closes exist, then go long with the full cash
+    balance when the trend is up: SMA-12 above SMA-48 AND the trailing
+    24-bar return above +0.20%.
+  - Exit the whole position when the trend reverses (SMA-12 below SMA-48),
+    or on a -4% stop from the entry close, or on a -2% trailing stop from
+    the highest close seen since entry.
+  - At most 3 entries per run, and at least 144 bars (cooldown) after a
+    sell before the next entry. Few, slow trades: a full-size round trip
+    costs about 26 bps in fees, slippage and impact, so a trade has to
+    catch a move larger than that; the EMA 8/21 cross (72 trades) loses
+    about -10.7% net on the dev window for exactly that reason.
 
-Strategy (long only, one CBBTC position, $1,000 paper USDC):
-- Wait for 48 bars of history, then buy the full cash balance only when
-  the trend is confirmed: SMA-12 above SMA-48 and the trailing 24-bar
-  return above +0.20%. That is the slow momentum / buy-and-hold idea.
-- Sell the whole position when the trend turns (SMA-12 below SMA-48 and
-  the 24-bar return negative), on a -4% stop from entry, or on a -2%
-  trailing fall from the highest close since entry.
-- At most 3 entries per run and a 144-bar cooldown after a sell, so
-  round-trip fees (4 bps fee + 2 bps slippage + price impact, about
-  26 bps a round trip) cannot eat the bot the way fast signals do.
-
-Why slow: on the 1,440-bar dev window (close $58,777.82 -> $60,463.23,
-+2.87%) buy-and-hold made about +2.53% net of fees and a 24-bar
-momentum entry about +2.97% net, while an EMA 8/21 cross made 72
-trades and lost about -10.7% net because every whipsaw paid the
-round-trip cost. This bot therefore trades rarely and only with the
-trend. It is deterministic: integer prices only, no clock, no
-randomness, no environment, no network, standard library only.
+Protocol: agent-fun/bars-replay/v1, via the kit SDK shim in vendor/
+(standard library only). One reply per batch, echoing its seq. Orders
+decided on bar k fill at bar k+1's open. Deterministic: no clock, no
+environment, no unseeded random; all comparisons are exact integer
+arithmetic on the bars' price integers (price_scale 5).
 """
 
-import json
+import os
 import sys
 
-PROTOCOL = "agent-fun/bars-replay/v1"
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+import makefun_bars
+
 SYMBOL = "CBBTC"
-MIN_NOTIONAL = 1_000_000  # 1 USDC, in micro-USDC quote units
-MAX_SLIPPAGE_BPS = 100  # 1% from the latest close
-MAX_ENTRIES = 3
-COOLDOWN_BARS = 144
-ENTRY_RETURN_BPS = 20  # +0.20% over the trailing 24 bars
-STOP_BPS = 400  # sell at -4% from the entry close
-TRAILING_BPS = 200  # sell at -2% from the peak close since entry
-LAST_TRADE_SEQ = 1438  # do not open/close on the final bars; the harness flattens at the close
+
+# Fixed strategy parameters.
+SMA_FAST = 12
+SMA_SLOW = 48
+LOOKBACK_BARS = 24          # bars for the momentum return filter
+RETURN_MIN_NUM = 1002       # 24-bar return must beat +0.20%: now*1000 > then*1002
+RETURN_MIN_DEN = 1000
+STOP_NUM = 96               # -4% stop from the entry close: close*100 < entry*96
+STOP_DEN = 100
+TRAIL_NUM = 98              # -2% trailing stop from the peak close: close*100 < peak*98
+TRAIL_DEN = 100
+MAX_ENTRIES = 3             # at most 3 entries per run
+COOLDOWN_BARS = 144         # bars to wait after a sell before the next entry
+MAX_SLIPPAGE_BPS = 10000    # wide open, as in the kit baselines
+
+# Close history (price integers at price_scale 5), one per batch, in order.
+closes = []
+# Entry bookkeeping for the current / latest position.
+entry_close = None          # close of the bar on which the buy was decided
+peak_close = None           # highest close seen while holding
+entries_sent = 0            # buy orders sent this run
+last_sell_seq = None        # seq of the batch on which the last sell was sent
 
 
-def sma(closes, n):
-    """Integer simple moving average of the last n closes, or None."""
-    if len(closes) < n:
-        return None
-    return sum(closes[-n:]) // n
+def sma_fast_above_slow():
+    """True when SMA-12 > SMA-48, compared exactly: sum12*4 > sum48."""
+    fast = sum(closes[-SMA_FAST:])
+    slow = sum(closes[-SMA_SLOW:])
+    return fast * SMA_SLOW > slow * SMA_FAST
 
 
-class Bot:
-    def __init__(self, hello):
-        self.hello = hello
-        self.warmup_bars = int(hello.get("warmup_bars") or 0)
-        caps = hello.get("caps") or {}
-        self.max_weight_bps = int(caps.get("max_weight_bps") or 10000)
-        fees = hello.get("fees") or {}
-        self.min_notional = int(fees.get("min_notional_quote_units") or MIN_NOTIONAL)
-        self.closes = []
-        self.entries = 0
-        self.cooldown_until = 0
-        self.entry_close = None
-        self.peak_close = None
-        self.pending_entry_close = None
-        self.pending_seq = -10
+def sma_fast_below_slow():
+    """True when SMA-12 < SMA-48, compared exactly: sum12*4 < sum48."""
+    fast = sum(closes[-SMA_FAST:])
+    slow = sum(closes[-SMA_SLOW:])
+    return fast * SMA_SLOW < slow * SMA_FAST
 
-    def decide(self, batch):
-        """Decide the orders for one batch (one bar). Returns a list."""
-        seq = int(batch["seq"])
-        if seq < self.warmup_bars:
-            return []
-        bar = None
-        for item in batch.get("bars") or []:
-            if item.get("symbol") == SYMBOL:
-                bar = item
-                break
-        if bar is None:
-            return []
-        close = int(bar["c"])
-        self.closes.append(close)
-        account = batch.get("account") or {}
-        cash = int(account.get("cash_quote_units") or 0)
-        equity = int(account.get("equity_quote_units") or cash)
-        holding = None
-        for pos in account.get("positions") or []:
-            if pos.get("symbol") == SYMBOL:
-                holding = pos
-                break
-        qty = int(holding["qty"]) if holding is not None else 0
-        if qty <= 0:
-            if seq > self.pending_seq + 2:
-                self.pending_entry_close = None
-            self.entry_close = None
-            self.peak_close = None
-        else:
-            if self.entry_close is None:
-                self.entry_close = self.pending_entry_close or close
-                self.peak_close = close
-            if close > self.peak_close:
-                self.peak_close = close
-        if seq >= LAST_TRADE_SEQ:
-            return []
-        # Trailing 24-bar return, in bps (needs 25 closes).
-        ret24_bps = None
-        if len(self.closes) >= 25:
-            ref = self.closes[-25]
-            ret24_bps = (close - ref) * 10000 // ref
-        fast = sma(self.closes, 12)
-        slow = sma(self.closes, 48)
-        if qty > 0:
-            sell = False
-            if self.entry_close is not None and close * 100 <= self.entry_close * (100 - STOP_BPS // 100):
-                sell = True  # -4% stop from entry
-            if self.peak_close is not None and close * 100 <= self.peak_close * (100 - TRAILING_BPS // 100):
-                sell = True  # -2% trailing fall from the peak
-            if fast is not None and slow is not None and ret24_bps is not None:
-                if fast < slow and ret24_bps < 0:
-                    sell = True  # trend turned down
-            if sell:
-                self.cooldown_until = seq + COOLDOWN_BARS
-                return [{"side": "sell", "symbol": SYMBOL, "qty": str(qty), "max_slippage_bps": MAX_SLIPPAGE_BPS}]
-            return []
-        # No position: buy only on a confirmed slow uptrend.
-        if (
-            len(self.closes) >= 48
-            and self.entries < MAX_ENTRIES
-            and seq >= self.cooldown_until
-            and fast is not None
-            and slow is not None
-            and ret24_bps is not None
-            and fast > slow
-            and ret24_bps > ENTRY_RETURN_BPS
-            and cash >= self.min_notional
-        ):
-            room = equity * self.max_weight_bps // 10000
-            notional = cash if cash < room else room
-            if notional >= self.min_notional:
-                self.entries += 1
-                self.pending_entry_close = close
-                self.pending_seq = seq
-                return [{"side": "buy", "symbol": SYMBOL, "notional_quote_units": str(notional), "max_slippage_bps": MAX_SLIPPAGE_BPS}]
+
+def momentum_ok():
+    """True when the trailing 24-bar return beats +0.20%."""
+    now = closes[-1]
+    then = closes[-LOOKBACK_BARS - 1]
+    return now * RETURN_MIN_DEN > then * RETURN_MIN_NUM
+
+
+def on_batch(state, batch):
+    global entry_close, peak_close, entries_sent, last_sell_seq
+
+    close = state.close(SYMBOL)
+    if close is None:
+        return []
+    closes.append(close)
+
+    holding = state.positions.get(SYMBOL)
+
+    if holding is not None:
+        # Track the peak close while holding, for the trailing stop.
+        if peak_close is None or close > peak_close:
+            peak_close = close
+        if entry_close is None:
+            entry_close = close
+        # Exit: trend reversal, -4% stop, or -2% trailing stop.
+        stop_hit = close * STOP_DEN < entry_close * STOP_NUM
+        trail_hit = close * TRAIL_DEN < peak_close * TRAIL_NUM
+        if sma_fast_below_slow() or stop_hit or trail_hit:
+            last_sell_seq = batch["seq"]
+            entry_close = None
+            peak_close = None
+            return [{
+                "side": "sell",
+                "symbol": SYMBOL,
+                "qty": holding.qty,
+                "max_slippage_bps": MAX_SLIPPAGE_BPS,
+            }]
         return []
 
+    # Flat: only enter with enough history, few entries, and past cooldown.
+    if len(closes) < SMA_SLOW:
+        return []
+    if entries_sent >= MAX_ENTRIES:
+        return []
+    if last_sell_seq is not None and batch["seq"] - last_sell_seq < COOLDOWN_BARS:
+        return []
+    if not (sma_fast_above_slow() and momentum_ok()):
+        return []
 
-def main():
-    bot = None
-    for raw in sys.stdin.buffer:
-        if not raw.strip():
-            continue
-        msg = json.loads(raw.decode("utf-8"))
-        kind = msg.get("type")
-        if kind == "hello":
-            if msg.get("protocol") != PROTOCOL:
-                raise ValueError("unsupported protocol: %r" % (msg.get("protocol"),))
-            bot = Bot(msg)
-        elif kind == "batch":
-            if bot is None:
-                raise ValueError("batch before hello")
-            orders = bot.decide(msg)
-            reply = json.dumps({"type": "reply", "seq": int(msg["seq"]), "orders": orders}, separators=(",", ":"))
-            sys.stdout.write(reply + "\n")
-            sys.stdout.flush()
-        elif kind == "done":
-            return 0
-        else:
-            raise ValueError("unknown message type: %r" % (kind,))
-    raise ValueError("input ended before done")
+    room = state.weight_room(SYMBOL)
+    spend = state.cash if state.cash < room else room
+    min_notional = int(state.hello["fees"]["min_notional_quote_units"])
+    if spend < min_notional:
+        return []
+    entries_sent += 1
+    entry_close = close
+    peak_close = close
+    return [{
+        "side": "buy",
+        "symbol": SYMBOL,
+        "notional_quote_units": spend,
+        "max_slippage_bps": MAX_SLIPPAGE_BPS,
+    }]
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+def on_hello(state):
+    # No warm-up in this competition (warmup_bars 0): the first batch is
+    # tradable, but we wait for 48 closes before the first entry anyway.
+    return None
+
+
+makefun_bars.run(on_batch, on_hello=on_hello)
